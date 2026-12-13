@@ -395,16 +395,32 @@ function Set-Failed($j, $err) {
     $Status.Text = "Download failed ($($j.Name)): $err"
 }
 
-function Switch-Preview($btn) {
-    $player.Stop()
-    $prev = $script:playBtn
-    if ($prev) { $prev.Content = $ICON_PLAY }
+function Stop-Preview {
+    $player.Pause(); $player.Source = $null
+    if ($script:playBtn) { $script:playBtn.Content = $ICON_PLAY }
     $script:playBtn = $null
+}
+
+function Switch-Preview($btn) {
+    $prev = $script:playBtn
+    Stop-Preview
     if ($prev -eq $btn) { return }
     $u = "$($btn.Tag.preview_url)"
     if ($u.StartsWith('//')) { $u = "https:$u" }
-    $player.Open([uri]$u); $player.Play()
+    $player.Source = [Windows.Media.Core.MediaSource]::CreateFromUri([uri]$u)
+    $player.Play()
     $btn.Content = $ICON_STOP; $script:playBtn = $btn
+    # WinRT events fire on other threads, which PowerShell can't handle, so poll for the end instead
+    Add-Job @{ Task = $never; Btn = $btn; Started = [DateTime]::Now; Progress = ${function:Watch-Preview}; Done = {} }
+}
+
+function Watch-Preview($j) {
+    if ($script:playBtn -ne $j.Btn) { $j.Finished = $true; return }   # stopped, or another preview took over
+    $s = $player.PlaybackSession
+    $ended = $s.NaturalDuration.TotalSeconds -gt 0 -and $s.PlaybackState -eq 'Paused' -and
+        $s.Position.TotalSeconds -ge $s.NaturalDuration.TotalSeconds - 0.5
+    $stuck = $s.PlaybackState -ne 'Playing' -and ([DateTime]::Now - $j.Started).TotalSeconds -gt 30   # e.g. preview missing
+    if ($ended -or $stuck) { Stop-Preview; $j.Finished = $true }
 }
 
 try {
@@ -419,15 +435,21 @@ try {
         Set-Variable -Name $n -Value $win.FindName($n)
     }
 
-    $player = [Windows.Media.MediaPlayer]::new(); $player.Volume = 0.4
-    $player.Add_MediaEnded({ if ($script:playBtn) { $script:playBtn.Content = $ICON_PLAY; $script:playBtn = $null } })
+    # previews use the modern Windows media engine; WPF's MediaPlayer needs the legacy Windows Media Player, often missing
+    $null = [Windows.Media.Playback.MediaPlayer, Windows.Media.Playback, ContentType = WindowsRuntime]
+    $null = [Windows.Media.Core.MediaSource, Windows.Media.Core, ContentType = WindowsRuntime]
+    $player = [Windows.Media.Playback.MediaPlayer]::new(); $player.Volume = 0.4
+    $never = [Threading.Tasks.TaskCompletionSource[bool]]::new().Task   # placeholder task for polled jobs
+
+    # an error in any button handler shows in the status bar instead of closing the app
+    $win.Dispatcher.Add_UnhandledException({ param($s, $e) $Status.Text = "Error: $($e.Exception.Message)"; $e.Handled = $true })
 
     # one timer polls every pending HTTP task, so the UI never blocks
     $timer = [Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [TimeSpan]::FromMilliseconds(150)
     $timer.Add_Tick({
             foreach ($j in @($script:jobs)) {
-                if ($j.Task.IsCompleted) { $script:jobs.Remove($j); & $j.Done $j }
+                if ($j.Task.IsCompleted -or $j.Finished) { $script:jobs.Remove($j); & $j.Done $j }
                 elseif ($j.Progress) { & $j.Progress $j }
             }
             if (-not $script:jobs.Count) { $timer.Stop() }
@@ -452,7 +474,7 @@ try {
     $found = Find-SongsFolder
     if ($found) { Use-SongsFolder $found }
     $win.Add_ContentRendered({ $Search.Focus(); if (-not $script:songs) { Select-SongsFolder } else { Start-Search } })
-    $win.Add_Closed({ $timer.Stop(); $player.Close(); $http.Dispose() })
+    $win.Add_Closed({ $timer.Stop(); $player.Dispose(); $http.Dispose() })
 
     [void]$win.ShowDialog()
 } catch {
