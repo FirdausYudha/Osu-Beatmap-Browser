@@ -1,1 +1,3 @@
 settings.txt
+# built by tools/build-exe.ps1, shipped through Releases
+*.exe

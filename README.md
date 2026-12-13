@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" width="128" alt="osu! beatmap browser logo"></p>
+
 # osu! beatmap browser
 
 A lightweight beatmap search and downloader for **osu! stable**, for players without osu!direct.
@@ -25,17 +27,23 @@ Windows 10 or 11. Nothing to install: it uses the PowerShell 5.1 and WPF that sh
 
 ## Usage
 
-1. Download or clone this repo anywhere (inside your osu! folder works too).
-2. Double-click `osu-search.bat`.
+1. Download the zip from **Releases** (or clone this repo) and extract it anywhere. Inside your osu! folder works too.
+2. Double-click `osu-beatmap-browser.exe`, or `osu-search.bat` if you cloned the repo.
+   Keep the exe next to `osu-search.ps1` and the `assets` folder: it is only a launcher for the script.
 3. On first run it looks for your Songs folder automatically (`%LOCALAPPDATA%\osu!\Songs`, or next to the script). If it can't find it, it asks you to pick one.
    You can change it anytime with **Change...** at the bottom right; the choice is saved in `settings.txt`.
 
 If Windows blocks the script after downloading, right-click `osu-search.ps1` > Properties > tick **Unblock**.
+The exe isn't code-signed, so SmartScreen may warn the first time: click **More info > Run anyway**, or use `osu-search.bat`.
 
 ## How it works
 
 Search and downloads go through the [osu.direct](https://osu.direct) beatmap mirror (unofficial, not run by ppy).
 If the mirror is down, searching and downloading stop working until it is back.
+
+## Building the exe
+
+Run `powershell -ExecutionPolicy Bypass -File tools\build-exe.ps1`. It compiles `tools/launcher.cs` with the C# compiler built into Windows and embeds `assets/icon.ico`. The source is ~20 lines, so you can see exactly what the exe does.
 
 ## Updating the screenshot
 

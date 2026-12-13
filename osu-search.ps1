@@ -409,7 +409,12 @@ function Switch-Preview($btn) {
 
 try {
     (Get-Process -Id $PID).PriorityClass = 'BelowNormal'   # never compete with osu! for CPU
+    # own taskbar group, so the taskbar shows this app's icon instead of PowerShell's
+    Add-Type -Namespace Win -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern int SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string id);'
+    [void][Win.Shell]::SetCurrentProcessExplicitAppUserModelID('osu-beatmap-browser')
     $win = [Windows.Markup.XamlReader]::Parse($mainXaml)
+    $icon = Join-Path $PSScriptRoot 'assets\icon.ico'
+    if (Test-Path -LiteralPath $icon) { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([uri]$icon) }
     foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel', 'SortPanel', 'Featured') {
         Set-Variable -Name $n -Value $win.FindName($n)
     }
