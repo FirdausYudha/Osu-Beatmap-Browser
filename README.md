@@ -7,6 +7,8 @@ It runs as a separate window and never touches the game client, so there is no r
 ## Features
 
 - Search by title, artist, mapper or tags (empty search shows the newest maps)
+- Sort by **Newest**, **Most played**, **Most favourited** or **Recently updated**
+- **Featured Artist only** toggle for maps of officially licensed songs
 - Filter by **mode** (osu! / taiko / catch / mania), **status** (ranked, loved, qualified, pending, graveyard) and **star rating**
 - Difficulty chips colored by star rating; hover one for CS / AR / OD / HP
 - Song preview, cover art, BPM and length

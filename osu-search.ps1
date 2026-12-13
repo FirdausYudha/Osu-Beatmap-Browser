@@ -48,7 +48,7 @@ function Select-SongsFolder {
 $script:sets = [Collections.ArrayList]::new()
 $script:rows = @{}
 $script:jobs = [Collections.ArrayList]::new()
-$script:mode = -1; $script:rank = '1'; $script:offset = 0; $script:searchId = 0
+$script:mode = -1; $script:rank = '1'; $script:sort = ''; $script:offset = 0; $script:searchId = 0; $script:pages = 0
 $script:loading = $false; $script:hasMore = $true; $script:playBtn = $null
 
 $mainXaml = @'
@@ -71,10 +71,10 @@ $mainXaml = @'
     </ControlTemplate>
    </Setter.Value></Setter>
   </Style>
-  <Style TargetType="RadioButton">
+  <Style TargetType="ToggleButton">
    <Setter Property="Foreground" Value="#C8C8D8"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,6,0"/>
    <Setter Property="Template"><Setter.Value>
-    <ControlTemplate TargetType="RadioButton">
+    <ControlTemplate TargetType="ToggleButton">
      <Border x:Name="b" Background="#24242E" CornerRadius="14" Padding="12,5"><ContentPresenter/></Border>
      <ControlTemplate.Triggers>
       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#30303C"/></Trigger>
@@ -83,6 +83,7 @@ $mainXaml = @'
     </ControlTemplate>
    </Setter.Value></Setter>
   </Style>
+  <Style TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}"/>
   <Style TargetType="TextBox">
    <Setter Property="Background" Value="#24242E"/><Setter Property="Foreground" Value="#E8E8F0"/><Setter Property="BorderBrush" Value="#34343F"/>
    <Setter Property="Padding" Value="10,8"/><Setter Property="CaretBrush" Value="White"/><Setter Property="FontSize" Value="14"/><Setter Property="VerticalContentAlignment" Value="Center"/>
@@ -100,6 +101,20 @@ $mainXaml = @'
    <Button x:Name="Go" Grid.Column="1" Content="Search" Margin="8,0,0,0" Padding="24,8"/>
   </Grid>
   <WrapPanel Grid.Row="1" Margin="0,14,0,6">
+   <StackPanel Margin="0,0,28,8">
+    <TextBlock Text="SORT" Style="{StaticResource Label}"/>
+    <StackPanel x:Name="SortPanel" Orientation="Horizontal">
+     <RadioButton GroupName="s" Tag="" Content="Newest" IsChecked="True"/>
+     <RadioButton GroupName="s" Tag="play_count:desc" Content="Most played" ToolTip="Closest thing to most downloaded: the mirror has no download counts"/>
+     <RadioButton GroupName="s" Tag="favourite_count:desc" Content="Most favourited"/>
+     <RadioButton GroupName="s" Tag="last_updated:desc" Content="Recently updated"/>
+    </StackPanel>
+   </StackPanel>
+   <StackPanel Margin="0,0,28,8">
+    <TextBlock Text="SHOW" Style="{StaticResource Label}"/>
+    <ToggleButton x:Name="Featured" Content="Featured Artist only" HorizontalAlignment="Left"
+                  ToolTip="Only maps of songs licensed through osu!'s Featured Artist program"/>
+   </StackPanel>
    <StackPanel Margin="0,0,28,8">
     <TextBlock Text="MODE" Style="{StaticResource Label}"/>
     <StackPanel x:Name="ModePanel" Orientation="Horizontal">
@@ -247,9 +262,12 @@ function Update-Filter {
     $shown = 0
     foreach ($set in $script:sets) {
         $row = $script:rows["$($set.id)"]
-        $diffs = @($set.beatmaps | Where-Object {
-                ($script:mode -lt 0 -or $_.mode_int -eq $script:mode) -and $_.difficulty_rating -ge $min -and $_.difficulty_rating -le $max
-            } | Sort-Object difficulty_rating)
+        # track_id is only set on Featured Artist songs; the mirror can't filter on it, so it's done here
+        $diffs = @(if (-not ($Featured.IsChecked -and -not $set.track_id)) {
+                $set.beatmaps | Where-Object {
+                    ($script:mode -lt 0 -or $_.mode_int -eq $script:mode) -and $_.difficulty_rating -ge $min -and $_.difficulty_rating -le $max
+                } | Sort-Object difficulty_rating
+            })
         $chips = $row.FindName('Chips'); $chips.Children.Clear()
         foreach ($d in $diffs) { [void]$chips.Children.Add((New-Chip $d)) }
         $row.Visibility = if ($diffs.Count) { 'Visible' } else { 'Collapsed' }
@@ -257,13 +275,15 @@ function Update-Filter {
     }
     if (-not $script:loading) {
         $Status.Text = if ($script:sets.Count) { "Showing $shown of $($script:sets.Count) loaded sets" } else { 'No results.' }
+        # local filters can hide most of a page; fetch a few more pages so the list isn't empty
+        if ($shown -lt 10 -and $script:hasMore -and $script:pages -lt 6) { Start-Search -More }
     }
 }
 
 function Start-Search([switch]$More) {
     if ($More) { if ($script:loading -or -not $script:hasMore) { return } }
     else {
-        $script:searchId++; $script:offset = 0; $script:hasMore = $true
+        $script:searchId++; $script:offset = 0; $script:hasMore = $true; $script:pages = 0
         $script:sets.Clear(); $script:rows.Clear(); $List.Children.Clear(); $Scroll.ScrollToTop()
     }
     $script:loading = $true
@@ -272,6 +292,8 @@ function Start-Search([switch]$More) {
     if ($q) { $url += '&query=' + [uri]::EscapeDataString($q) }
     if ($script:mode -ge 0) { $url += "&mode=$($script:mode)" }
     if ($script:rank -ne '') { $url += "&status=$($script:rank)" }
+    $sort = if ($script:sort) { $script:sort } elseif ($script:rank -in '1', '3', '4') { 'ranked_date:desc' } else { 'last_updated:desc' }
+    $url += "&sort=$sort"
     $Status.Text = 'Searching...'
     Add-Job (@{ Id = $script:searchId; Task = $http.GetByteArrayAsync($url); Done = ${function:Receive-Search} })
 }
@@ -283,6 +305,7 @@ function Receive-Search($j) {
     $new = @([Text.Encoding]::UTF8.GetString($j.Task.Result) | ConvertFrom-Json | ForEach-Object { $_ })
     $script:offset += $new.Count
     $script:hasMore = $new.Count -ge $PAGE
+    $script:pages++
     foreach ($set in $new) {
         $id = "$($set.id)"
         if ($script:rows.ContainsKey($id)) { continue }
@@ -372,7 +395,7 @@ function Switch-Preview($btn) {
 try {
     (Get-Process -Id $PID).PriorityClass = 'BelowNormal'   # never compete with osu! for CPU
     $win = [Windows.Markup.XamlReader]::Parse($mainXaml)
-    foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel') {
+    foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel', 'SortPanel', 'Featured') {
         Set-Variable -Name $n -Value $win.FindName($n)
     }
 
@@ -391,6 +414,8 @@ try {
         })
 
     foreach ($rb in $ModePanel.Children) { $rb.Add_Checked({ param($s) $script:mode = [int]$s.Tag; Start-Search }) }
+    foreach ($rb in $SortPanel.Children) { $rb.Add_Checked({ param($s) $script:sort = "$($s.Tag)"; Start-Search }) }
+    $Featured.Add_Click({ Update-Filter })
     foreach ($rb in $RankPanel.Children) { $rb.Add_Checked({ param($s) $script:rank = "$($s.Tag)"; Start-Search }) }
     $MinStar.Add_ValueChanged({ if ($MinStar.Value -gt $MaxStar.Value) { $MaxStar.Value = $MinStar.Value }; Update-Filter })
     $MaxStar.Add_ValueChanged({ if ($MaxStar.Value -lt $MinStar.Value) { $MinStar.Value = $MaxStar.Value }; Update-Filter })
