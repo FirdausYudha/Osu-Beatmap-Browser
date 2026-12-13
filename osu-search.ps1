@@ -31,7 +31,7 @@ function Use-SongsFolder($path) {
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     $installed.Clear()
     Get-ChildItem -LiteralPath $path -Name | ForEach-Object { if ($_ -match '^(\d+)') { [void]$installed.Add($Matches[1]) } }
-    $DestLabel.Text = "Save to: $path"; $DestLabel.ToolTip = $path
+    $DestLabel.Text = "Save to: $($path.Replace($env:USERPROFILE, '~'))"; $DestLabel.ToolTip = $path   # ~ keeps your username out of screenshots
 }
 
 function Select-SongsFolder {

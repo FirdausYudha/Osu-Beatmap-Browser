@@ -4,6 +4,8 @@ A lightweight beatmap search and downloader for **osu! stable**, for players wit
 
 It runs as a separate window and never touches the game client, so there is no risk to your account.
 
+![osu! beatmap browser](docs/screenshot.png)
+
 ## Features
 
 - Search by title, artist, mapper or tags (empty search shows the newest maps)
@@ -34,6 +36,10 @@ If Windows blocks the script after downloading, right-click `osu-search.ps1` > P
 
 Search and downloads go through the [osu.direct](https://osu.direct) beatmap mirror (unofficial, not run by ppy).
 If the mirror is down, searching and downloading stop working until it is back.
+
+## Updating the screenshot
+
+Run `powershell -ExecutionPolicy Bypass -File tools\screenshot.ps1`. It opens the app, waits for maps to load, saves `docs/screenshot.png` and closes the app.
 
 ## Disclaimer
 
