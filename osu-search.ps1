@@ -203,14 +203,29 @@ function New-Chip($d) {
     $prefix = if ($script:mode -lt 0) { "$($MODES[$d.mode_int]) " } else { '' }
     $tb.Text = '{0}{1} {2:N2}' -f $prefix, $STAR, $s
     $tb.FontSize = 11; $tb.FontWeight = 'SemiBold'
-    $tb.Foreground = B $(if ($s -ge 6.5) { '#FFD966' } else { '#16161D' })
+    $fg = B $(if ($s -ge 6.5) { '#FFD966' } else { '#16161D' })
+    $tb.Foreground = $fg
+
+    # stats under the star rating inside the chip, only the ones that matter for that mode
+    $stats = [Windows.Controls.TextBlock]::new()
+    $stats.Text = switch ($d.mode_int) {
+        1 { "OD $($d.accuracy)  HP $($d.drain)" }                              # taiko
+        2 { "CS $($d.cs)  AR $($d.ar)  HP $($d.drain)" }                       # catch
+        3 { "$($d.cs)K  OD $($d.accuracy)  HP $($d.drain)" }                   # mania: CS = key count
+        default { "CS $($d.cs)  AR $($d.ar)  OD $($d.accuracy)  HP $($d.drain)" }
+    }
+    $stats.FontSize = 10; $stats.Foreground = $fg; $stats.Opacity = 0.8
+
+    $inner = [Windows.Controls.StackPanel]::new()
+    [void]$inner.Children.Add($tb); [void]$inner.Children.Add($stats)
+
     $chip = [Windows.Controls.Border]::new()
     $chip.Background = B (Get-StarColor $s)
-    $chip.CornerRadius = [Windows.CornerRadius]::new(9)
-    $chip.Padding = [Windows.Thickness]::new(8, 1, 8, 1)
-    $chip.Margin = [Windows.Thickness]::new(0, 0, 5, 4)
-    $chip.ToolTip = "$($d.version) ($($MODES[$d.mode_int]))`nCS $($d.cs)  AR $($d.ar)  OD $($d.accuracy)  HP $($d.drain)"
-    $chip.Child = $tb
+    $chip.CornerRadius = [Windows.CornerRadius]::new(7)
+    $chip.Padding = [Windows.Thickness]::new(8, 3, 8, 3)
+    $chip.Margin = [Windows.Thickness]::new(0, 0, 6, 6)
+    $chip.ToolTip = $d.version   # difficulty name stays available on hover
+    $chip.Child = $inner
     $chip
 }
 

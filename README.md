@@ -12,7 +12,7 @@ It runs as a separate window and never touches the game client, so there is no r
 - Sort by **Newest**, **Most played**, **Most favourited** or **Recently updated**
 - **Featured Artist only** toggle for maps of officially licensed songs
 - Filter by **mode** (osu! / taiko / catch / mania), **status** (ranked, loved, qualified, pending, graveyard) and **star rating**
-- Difficulty chips colored by star rating; hover one for CS / AR / OD / HP
+- Difficulty chips colored by star rating, with CS / AR / OD / HP shown under each (only the stats that matter for that mode)
 - Song preview, cover art, BPM and length
 - One-click download with progress, straight into your Songs folder
 - Optional instant import: hands the `.osz` to osu! so the map shows up without pressing F5
