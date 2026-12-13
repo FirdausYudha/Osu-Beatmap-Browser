@@ -1,0 +1,415 @@
+# osu! beatmap browser: search the osu.direct mirror, filter by mode / status / stars, download into Songs.
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Net.Http
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+$settingsFile = Join-Path $PSScriptRoot 'settings.txt'   # holds the chosen Songs folder
+$script:songs = $null; $script:osuExe = $null
+$api    = 'https://osu.direct/api'
+$PAGE   = 30
+$STAR = [char]0x2605; $DOT = " $([char]0xB7) "; $ICON_PLAY = [string][char]0x25B6; $ICON_STOP = [string][char]0x25A0; $CHECK = [char]0x2713
+$MODES = 'osu!', 'taiko', 'catch', 'mania'
+
+$http = [Net.Http.HttpClient]::new()
+$http.Timeout = [TimeSpan]::FromMinutes(10)
+[void]$http.DefaultRequestHeaders.UserAgent.TryParseAdd('osu-dl-script/1.0')
+$brushConv = [Windows.Media.BrushConverter]::new()
+function B($hex) { $brushConv.ConvertFromString($hex) }
+
+$installed = [Collections.Generic.HashSet[string]]::new()
+
+# saved choice first, then the usual places relative to this script, then the default osu! install
+function Find-SongsFolder {
+    $saved = if (Test-Path -LiteralPath $settingsFile) { Get-Content -LiteralPath $settingsFile -TotalCount 1 }
+    foreach ($p in $saved, (Join-Path $PSScriptRoot 'Songs'), (Join-Path (Split-Path $PSScriptRoot) 'Songs'), (Join-Path $env:LOCALAPPDATA 'osu!\Songs')) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Container)) { return $p }
+    }
+}
+
+function Use-SongsFolder($path) {
+    $script:songs = $path
+    $script:osuExe = @((Join-Path (Split-Path $path) 'osu!.exe'), (Join-Path $env:LOCALAPPDATA 'osu!\osu!.exe')) |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $installed.Clear()
+    Get-ChildItem -LiteralPath $path -Name | ForEach-Object { if ($_ -match '^(\d+)') { [void]$installed.Add($Matches[1]) } }
+    $DestLabel.Text = "Save to: $path"; $DestLabel.ToolTip = $path
+}
+
+function Select-SongsFolder {
+    Add-Type -AssemblyName System.Windows.Forms
+    $dlg = [Windows.Forms.FolderBrowserDialog]::new()
+    $dlg.Description = 'Choose your osu! Songs folder (where beatmaps are saved)'
+    if ($script:songs) { $dlg.SelectedPath = $script:songs }
+    if ($dlg.ShowDialog() -ne 'OK') { return }
+    Set-Content -LiteralPath $settingsFile -Value $dlg.SelectedPath -Encoding UTF8
+    Use-SongsFolder $dlg.SelectedPath
+    Start-Search   # refresh the "In library" marks for the new folder
+}
+
+$script:sets = [Collections.ArrayList]::new()
+$script:rows = @{}
+$script:jobs = [Collections.ArrayList]::new()
+$script:mode = -1; $script:rank = '1'; $script:offset = 0; $script:searchId = 0
+$script:loading = $false; $script:hasMore = $true; $script:playBtn = $null
+
+$mainXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  Title="osu! beatmap browser" Width="1020" Height="760" MinWidth="800" MinHeight="520" WindowStartupLocation="CenterScreen"
+  Background="#16161D" Foreground="#E8E8F0" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+ <Window.Resources>
+  <Style TargetType="Button">
+   <Setter Property="Background" Value="#FF66AA"/><Setter Property="Foreground" Value="White"/>
+   <Setter Property="Padding" Value="14,7"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FontWeight" Value="SemiBold"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="Button">
+     <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+      <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+     </Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Opacity" Value="0.85"/></Trigger>
+      <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.6"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+  <Style TargetType="RadioButton">
+   <Setter Property="Foreground" Value="#C8C8D8"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,6,0"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="RadioButton">
+     <Border x:Name="b" Background="#24242E" CornerRadius="14" Padding="12,5"><ContentPresenter/></Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="#30303C"/></Trigger>
+      <Trigger Property="IsChecked" Value="True"><Setter TargetName="b" Property="Background" Value="#FF66AA"/><Setter Property="Foreground" Value="White"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+  <Style TargetType="TextBox">
+   <Setter Property="Background" Value="#24242E"/><Setter Property="Foreground" Value="#E8E8F0"/><Setter Property="BorderBrush" Value="#34343F"/>
+   <Setter Property="Padding" Value="10,8"/><Setter Property="CaretBrush" Value="White"/><Setter Property="FontSize" Value="14"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+  </Style>
+  <Style x:Key="Label" TargetType="TextBlock">
+   <Setter Property="Foreground" Value="#6E6E85"/><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="2,0,0,6"/>
+  </Style>
+ </Window.Resources>
+ <Grid Margin="16">
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <Grid>
+   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <TextBox x:Name="Search"/>
+   <TextBlock x:Name="Hint" Text="Search title, artist, mapper or tags... (empty = newest)" Foreground="#6E6E85" FontSize="14" Margin="13,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+   <Button x:Name="Go" Grid.Column="1" Content="Search" Margin="8,0,0,0" Padding="24,8"/>
+  </Grid>
+  <WrapPanel Grid.Row="1" Margin="0,14,0,6">
+   <StackPanel Margin="0,0,28,8">
+    <TextBlock Text="MODE" Style="{StaticResource Label}"/>
+    <StackPanel x:Name="ModePanel" Orientation="Horizontal">
+     <RadioButton GroupName="m" Tag="-1" Content="All" IsChecked="True"/>
+     <RadioButton GroupName="m" Tag="0" Content="osu!"/>
+     <RadioButton GroupName="m" Tag="1" Content="taiko"/>
+     <RadioButton GroupName="m" Tag="2" Content="catch"/>
+     <RadioButton GroupName="m" Tag="3" Content="mania"/>
+    </StackPanel>
+   </StackPanel>
+   <StackPanel Margin="0,0,28,8">
+    <TextBlock Text="STATUS" Style="{StaticResource Label}"/>
+    <StackPanel x:Name="RankPanel" Orientation="Horizontal">
+     <RadioButton GroupName="r" Tag="" Content="Any"/>
+     <RadioButton GroupName="r" Tag="1" Content="Ranked" IsChecked="True"/>
+     <RadioButton GroupName="r" Tag="4" Content="Loved"/>
+     <RadioButton GroupName="r" Tag="3" Content="Qualified"/>
+     <RadioButton GroupName="r" Tag="0" Content="Pending"/>
+     <RadioButton GroupName="r" Tag="-2" Content="Graveyard"/>
+    </StackPanel>
+   </StackPanel>
+   <StackPanel Width="260" Margin="0,0,0,8">
+    <TextBlock x:Name="StarLabel" Text="STARS  0.0 - 10+" Style="{StaticResource Label}"/>
+    <Grid>
+     <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+     <Slider x:Name="MinStar" Minimum="0" Maximum="10" Value="0" TickFrequency="0.1" IsSnapToTickEnabled="True" ToolTip="Minimum stars"/>
+     <Slider x:Name="MaxStar" Grid.Column="1" Minimum="0" Maximum="10" Value="10" TickFrequency="0.1" IsSnapToTickEnabled="True" Margin="10,0,0,0" ToolTip="Maximum stars (10 = no limit)"/>
+    </Grid>
+   </StackPanel>
+  </WrapPanel>
+  <ScrollViewer x:Name="Scroll" Grid.Row="2" VerticalScrollBarVisibility="Auto">
+   <StackPanel>
+    <StackPanel x:Name="List"/>
+    <Button x:Name="More" Content="Load more" HorizontalAlignment="Center" Background="#2E2E3A" Margin="0,4,0,8" Visibility="Collapsed"/>
+   </StackPanel>
+  </ScrollViewer>
+  <Grid Grid.Row="3" Margin="0,12,0,0">
+   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <TextBlock x:Name="Status" Foreground="#9A9AB0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+   <StackPanel Grid.Column="1" Orientation="Horizontal">
+    <CheckBox x:Name="AutoImport" Content="Import into osu! right away" IsChecked="True" Foreground="#C8C8D8" VerticalAlignment="Center" Margin="0,0,14,0"
+              ToolTip="Opens the .osz with osu!.exe after download (starts osu! if it is closed)"/>
+    <TextBlock x:Name="DestLabel" Text="Save to: (not set)" Foreground="#6E6E85" VerticalAlignment="Center" MaxWidth="280" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+    <Button x:Name="ChangeDest" Content="Change..." Background="#2E2E3A" Margin="0,0,6,0" ToolTip="Choose the osu! Songs folder"/>
+    <Button x:Name="OpenSongs" Content="Open" Background="#2E2E3A" ToolTip="Open the Songs folder"/>
+   </StackPanel>
+  </Grid>
+ </Grid>
+</Window>
+'@
+
+$rowXaml = @'
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Background="#1F1F28" CornerRadius="8" Margin="0,0,0,8" Padding="10">
+ <Grid>
+  <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+  <Border x:Name="Cover" Width="76" Height="76" CornerRadius="6" Background="#2A2A36" VerticalAlignment="Top"/>
+  <StackPanel Grid.Column="1" Margin="14,0" VerticalAlignment="Center">
+   <DockPanel>
+    <Border x:Name="Badge" DockPanel.Dock="Left" CornerRadius="4" Padding="6,1" Margin="0,0,8,0" VerticalAlignment="Center">
+     <TextBlock x:Name="BadgeText" FontSize="10" FontWeight="Bold"/>
+    </Border>
+    <TextBlock x:Name="Title" FontSize="15" FontWeight="SemiBold" Cursor="Hand" TextTrimming="CharacterEllipsis" ToolTip="Open on osu.ppy.sh"/>
+   </DockPanel>
+   <TextBlock x:Name="Meta" Foreground="#9A9AB0" Margin="0,3,0,7" TextTrimming="CharacterEllipsis"/>
+   <WrapPanel x:Name="Chips"/>
+  </StackPanel>
+  <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+   <Button x:Name="Play" Width="40" Padding="0,7" Background="#2E2E3A" Margin="0,0,8,0" ToolTip="Preview"/>
+   <Button x:Name="Dl" MinWidth="128" Content="Download"/>
+  </StackPanel>
+ </Grid>
+</Border>
+'@
+
+function Add-Job($job) { [void]$script:jobs.Add($job); $timer.Start() }   # timer only runs while work is pending
+
+function Get-StarColor([double]$s) {
+    if ($s -lt 2) { '#4FC0FF' } elseif ($s -lt 2.7) { '#4FFFD5' } elseif ($s -lt 4) { '#F6F05C' }
+    elseif ($s -lt 5.3) { '#FF8068' } elseif ($s -lt 6.5) { '#FF4E6F' } elseif ($s -lt 8) { '#6563DE' } else { '#18158E' }
+}
+
+function New-Chip($d) {
+    $s = [double]$d.difficulty_rating
+    $tb = [Windows.Controls.TextBlock]::new()
+    $prefix = if ($script:mode -lt 0) { "$($MODES[$d.mode_int]) " } else { '' }
+    $tb.Text = '{0}{1} {2:N2}' -f $prefix, $STAR, $s
+    $tb.FontSize = 11; $tb.FontWeight = 'SemiBold'
+    $tb.Foreground = B $(if ($s -ge 6.5) { '#FFD966' } else { '#16161D' })
+    $chip = [Windows.Controls.Border]::new()
+    $chip.Background = B (Get-StarColor $s)
+    $chip.CornerRadius = [Windows.CornerRadius]::new(9)
+    $chip.Padding = [Windows.Thickness]::new(8, 1, 8, 1)
+    $chip.Margin = [Windows.Thickness]::new(0, 0, 5, 4)
+    $chip.ToolTip = "$($d.version) ($($MODES[$d.mode_int]))`nCS $($d.cs)  AR $($d.ar)  OD $($d.accuracy)  HP $($d.drain)"
+    $chip.Child = $tb
+    $chip
+}
+
+function Set-Installed($btn) {
+    $btn.Content = "$CHECK In library"
+    $btn.Background = B '#2E5E3A'
+    $btn.IsHitTestVisible = $false
+}
+
+function New-Row($set) {
+    $row = [Windows.Markup.XamlReader]::Parse($rowXaml)
+    $id = "$($set.id)"
+
+    $img = [Windows.Media.Imaging.BitmapImage]::new()
+    $img.BeginInit(); $img.UriSource = [uri]$set.covers.'list@2x'; $img.DecodePixelWidth = 152; $img.EndInit()
+    $brush = [Windows.Media.ImageBrush]::new($img); $brush.Stretch = 'UniformToFill'
+    $row.FindName('Cover').Background = $brush
+
+    $bg, $fg = switch -Regex ("$($set.status)") {
+        '^(ranked|approved)$' { '#B3FF66', '#16161D'; break }
+        '^loved$'             { '#FF66AB', '#FFFFFF'; break }
+        '^qualified$'         { '#66CCFF', '#16161D'; break }
+        '^(pending|wip)$'     { '#FFD966', '#16161D'; break }
+        default               { '#3A3A46', '#B0B0C0' }
+    }
+    $row.FindName('Badge').Background = B $bg
+    $badge = $row.FindName('BadgeText'); $badge.Text = "$($set.status)".ToUpper(); $badge.Foreground = B $fg
+
+    $title = $row.FindName('Title'); $title.Text = $set.title; $title.Tag = $set
+    $title.Add_MouseLeftButtonUp({ param($s) Start-Process "https://osu.ppy.sh/beatmapsets/$($s.Tag.id)" })
+
+    $len = [int]($set.beatmaps | Measure-Object total_length -Maximum).Maximum
+    $row.FindName('Meta').Text = "$($set.artist)${DOT}mapped by $($set.creator)$DOT$($set.bpm) BPM$DOT{0}:{1:00}" -f [math]::Floor($len / 60), ($len % 60)
+
+    $play = $row.FindName('Play'); $play.Content = $ICON_PLAY; $play.Tag = $set
+    if (-not $set.preview_url) { $play.IsEnabled = $false }
+    $play.Add_Click({ param($s) Switch-Preview $s })
+
+    $dl = $row.FindName('Dl'); $dl.Tag = $set
+    if ($installed.Contains($id)) { Set-Installed $dl }
+    $dl.Add_Click({ param($s) Start-Download $s })
+    $row
+}
+
+function Update-Filter {
+    $min = $MinStar.Value
+    $max = if ($MaxStar.Value -ge 10) { [double]::MaxValue } else { $MaxStar.Value }
+    $StarLabel.Text = 'STARS  {0:N1} - {1}' -f $min, $(if ($MaxStar.Value -ge 10) { '10+' } else { '{0:N1}' -f $MaxStar.Value })
+    $shown = 0
+    foreach ($set in $script:sets) {
+        $row = $script:rows["$($set.id)"]
+        $diffs = @($set.beatmaps | Where-Object {
+                ($script:mode -lt 0 -or $_.mode_int -eq $script:mode) -and $_.difficulty_rating -ge $min -and $_.difficulty_rating -le $max
+            } | Sort-Object difficulty_rating)
+        $chips = $row.FindName('Chips'); $chips.Children.Clear()
+        foreach ($d in $diffs) { [void]$chips.Children.Add((New-Chip $d)) }
+        $row.Visibility = if ($diffs.Count) { 'Visible' } else { 'Collapsed' }
+        if ($diffs.Count) { $shown++ }
+    }
+    if (-not $script:loading) {
+        $Status.Text = if ($script:sets.Count) { "Showing $shown of $($script:sets.Count) loaded sets" } else { 'No results.' }
+    }
+}
+
+function Start-Search([switch]$More) {
+    if ($More) { if ($script:loading -or -not $script:hasMore) { return } }
+    else {
+        $script:searchId++; $script:offset = 0; $script:hasMore = $true
+        $script:sets.Clear(); $script:rows.Clear(); $List.Children.Clear(); $Scroll.ScrollToTop()
+    }
+    $script:loading = $true
+    $url = "$api/v2/search?amount=$PAGE&offset=$($script:offset)"
+    $q = $Search.Text.Trim()
+    if ($q) { $url += '&query=' + [uri]::EscapeDataString($q) }
+    if ($script:mode -ge 0) { $url += "&mode=$($script:mode)" }
+    if ($script:rank -ne '') { $url += "&status=$($script:rank)" }
+    $Status.Text = 'Searching...'
+    Add-Job (@{ Id = $script:searchId; Task = $http.GetByteArrayAsync($url); Done = ${function:Receive-Search} })
+}
+
+function Receive-Search($j) {
+    if ($j.Id -ne $script:searchId) { return }   # a newer search replaced this one
+    $script:loading = $false
+    if ($j.Task.IsFaulted) { $Status.Text = "Search failed: $($j.Task.Exception.InnerException.Message)"; return }
+    $new = @([Text.Encoding]::UTF8.GetString($j.Task.Result) | ConvertFrom-Json | ForEach-Object { $_ })
+    $script:offset += $new.Count
+    $script:hasMore = $new.Count -ge $PAGE
+    foreach ($set in $new) {
+        $id = "$($set.id)"
+        if ($script:rows.ContainsKey($id)) { continue }
+        [void]$script:sets.Add($set)
+        $script:rows[$id] = New-Row $set
+        [void]$List.Children.Add($script:rows[$id])
+    }
+    $More.Visibility = if ($script:hasMore) { 'Visible' } else { 'Collapsed' }
+    Update-Filter
+}
+
+function Start-Download($btn) {
+    if (-not $script:songs) { $Status.Text = 'Choose your Songs folder first (Change... at the bottom right).'; return }
+    $set = $btn.Tag; $id = "$($set.id)"
+    $name =("$id $($set.artist) - $($set.title).osz") -replace '[\\/:*?"<>|]', '_'
+    $btn.IsEnabled = $false; $btn.Content = 'Connecting...'
+    Add-Job (@{
+            Btn = $btn; Id = $id; Name = $name; Path = (Join-Path $songs $name)
+            Task = $http.GetAsync("$api/d/$id", [Net.Http.HttpCompletionOption]::ResponseHeadersRead)
+            Done = ${function:Receive-Headers}
+        })
+}
+
+function Receive-Headers($j) {
+    try {
+        if ($j.Task.IsFaulted) { throw $j.Task.Exception.InnerException }
+        $resp = $j.Task.Result
+        if (-not $resp.IsSuccessStatusCode) { throw "mirror returned HTTP $([int]$resp.StatusCode)" }
+        $j.Total = $resp.Content.Headers.ContentLength
+        $j.Tmp = "$($j.Path).part"
+        $j.Fs = [IO.File]::Create($j.Tmp)
+        $j.Task = $resp.Content.ReadAsStreamAsync().Result.CopyToAsync($j.Fs)
+        $j.Done = ${function:Complete-Download}
+        $j.Progress = ${function:Show-Progress}
+        Add-Job ($j)
+    } catch { Set-Failed $j $_ }
+}
+
+function Show-Progress($j) {
+    # ponytail: reads Position while another thread writes; fine for a progress label, not for exact counts
+    try {
+        $done = $j.Fs.Position
+        $j.Btn.Content = if ($j.Total) { '{0}%' -f [int](100 * $done / $j.Total) } else { '{0:N1} MB' -f ($done / 1MB) }
+    } catch {}
+}
+
+function Complete-Download($j) {
+    try {
+        $j.Fs.Dispose()
+        if ($j.Task.IsFaulted) { throw $j.Task.Exception.InnerException }
+        if ([IO.File]::Exists($j.Path)) { [IO.File]::Delete($j.Path) }
+        [IO.File]::Move($j.Tmp, $j.Path)
+        [void]$installed.Add($j.Id)
+        $j.Btn.IsEnabled = $true
+        Set-Installed $j.Btn
+        if ($AutoImport.IsChecked -and $script:osuExe) {
+            Start-Process -FilePath $script:osuExe -ArgumentList "`"$($j.Path)`""
+            $Status.Text = "Downloaded $($j.Name), sent to osu! for import."
+        } else {
+            $Status.Text = "Downloaded $($j.Name). Press F5 in osu! song select to import."
+        }
+    } catch {
+        if ($j.Tmp) { Remove-Item -LiteralPath $j.Tmp -ErrorAction SilentlyContinue }
+        Set-Failed $j $_
+    }
+}
+
+function Set-Failed($j, $err) {
+    $j.Btn.IsEnabled = $true
+    $j.Btn.Content = 'Retry'
+    $j.Btn.Background = B '#C0394F'
+    $Status.Text = "Download failed ($($j.Name)): $err"
+}
+
+function Switch-Preview($btn) {
+    $player.Stop()
+    $prev = $script:playBtn
+    if ($prev) { $prev.Content = $ICON_PLAY }
+    $script:playBtn = $null
+    if ($prev -eq $btn) { return }
+    $u = "$($btn.Tag.preview_url)"
+    if ($u.StartsWith('//')) { $u = "https:$u" }
+    $player.Open([uri]$u); $player.Play()
+    $btn.Content = $ICON_STOP; $script:playBtn = $btn
+}
+
+try {
+    (Get-Process -Id $PID).PriorityClass = 'BelowNormal'   # never compete with osu! for CPU
+    $win = [Windows.Markup.XamlReader]::Parse($mainXaml)
+    foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel') {
+        Set-Variable -Name $n -Value $win.FindName($n)
+    }
+
+    $player = [Windows.Media.MediaPlayer]::new(); $player.Volume = 0.4
+    $player.Add_MediaEnded({ if ($script:playBtn) { $script:playBtn.Content = $ICON_PLAY; $script:playBtn = $null } })
+
+    # one timer polls every pending HTTP task, so the UI never blocks
+    $timer = [Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [TimeSpan]::FromMilliseconds(150)
+    $timer.Add_Tick({
+            foreach ($j in @($script:jobs)) {
+                if ($j.Task.IsCompleted) { $script:jobs.Remove($j); & $j.Done $j }
+                elseif ($j.Progress) { & $j.Progress $j }
+            }
+            if (-not $script:jobs.Count) { $timer.Stop() }
+        })
+
+    foreach ($rb in $ModePanel.Children) { $rb.Add_Checked({ param($s) $script:mode = [int]$s.Tag; Start-Search }) }
+    foreach ($rb in $RankPanel.Children) { $rb.Add_Checked({ param($s) $script:rank = "$($s.Tag)"; Start-Search }) }
+    $MinStar.Add_ValueChanged({ if ($MinStar.Value -gt $MaxStar.Value) { $MaxStar.Value = $MinStar.Value }; Update-Filter })
+    $MaxStar.Add_ValueChanged({ if ($MaxStar.Value -lt $MinStar.Value) { $MinStar.Value = $MaxStar.Value }; Update-Filter })
+    $Search.Add_TextChanged({ $Hint.Visibility = if ($Search.Text) { 'Hidden' } else { 'Visible' } })
+    $Search.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'Return') { Start-Search } })
+    $Go.Add_Click({ Start-Search })
+    $More.Add_Click({ Start-Search -More })
+    $Scroll.Add_ScrollChanged({
+            param($s, $e)
+            if ($e.ExtentHeight -gt 0 -and $e.VerticalOffset + $e.ViewportHeight -ge $e.ExtentHeight - 300) { Start-Search -More }
+        })
+    $OpenSongs.Add_Click({ if ($script:songs) { Start-Process explorer.exe -ArgumentList "`"$($script:songs)`"" } })
+    $ChangeDest.Add_Click({ Select-SongsFolder })
+    $found = Find-SongsFolder
+    if ($found) { Use-SongsFolder $found }
+    $win.Add_ContentRendered({ $Search.Focus(); if (-not $script:songs) { Select-SongsFolder } else { Start-Search } })
+    $win.Add_Closed({ $timer.Stop(); $player.Close(); $http.Dispose() })
+
+    [void]$win.ShowDialog()
+} catch {
+    [Windows.MessageBox]::Show("$_`n`n$($_.ScriptStackTrace)", 'osu! beatmap browser') | Out-Null
+}

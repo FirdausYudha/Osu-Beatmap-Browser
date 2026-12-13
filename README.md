@@ -1,0 +1,38 @@
+# osu! beatmap browser
+
+A lightweight beatmap search and downloader for **osu! stable**, for players without osu!direct.
+
+It runs as a separate window and never touches the game client, so there is no risk to your account.
+
+## Features
+
+- Search by title, artist, mapper or tags (empty search shows the newest maps)
+- Filter by **mode** (osu! / taiko / catch / mania), **status** (ranked, loved, qualified, pending, graveyard) and **star rating**
+- Difficulty chips colored by star rating; hover one for CS / AR / OD / HP
+- Song preview, cover art, BPM and length
+- One-click download with progress, straight into your Songs folder
+- Optional instant import: hands the `.osz` to osu! so the map shows up without pressing F5
+- Marks maps you already have as **In library**
+- Light on resources: idle at 0% CPU and below-normal process priority, so it won't steal frames from osu!
+
+## Requirements
+
+Windows 10 or 11. Nothing to install: it uses the PowerShell 5.1 and WPF that ship with Windows.
+
+## Usage
+
+1. Download or clone this repo anywhere (inside your osu! folder works too).
+2. Double-click `osu-search.bat`.
+3. On first run it looks for your Songs folder automatically (`%LOCALAPPDATA%\osu!\Songs`, or next to the script). If it can't find it, it asks you to pick one.
+   You can change it anytime with **Change...** at the bottom right; the choice is saved in `settings.txt`.
+
+If Windows blocks the script after downloading, right-click `osu-search.ps1` > Properties > tick **Unblock**.
+
+## How it works
+
+Search and downloads go through the [osu.direct](https://osu.direct) beatmap mirror (unofficial, not run by ppy).
+If the mirror is down, searching and downloading stop working until it is back.
+
+## Disclaimer
+
+Not affiliated with osu! or ppy Pty Ltd. Beatmaps belong to their mappers and artists.
