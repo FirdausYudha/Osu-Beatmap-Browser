@@ -8,6 +8,8 @@ It runs as a separate window and never touches the game client, so there is no r
 
 ![osu! beatmap browser](docs/screenshot.png)
 
+Also check out [osu! skin studio](https://github.com/FirdausYudha/Osu-Skin-Studio): build your own osu! skin from the skins you have.
+
 ## Features
 
 - Search by title, artist, mapper or tags (empty search shows the newest maps)
@@ -19,6 +21,7 @@ It runs as a separate window and never touches the game client, so there is no r
 - One-click download with progress, straight into your Songs folder
 - Optional instant import: hands the `.osz` to osu! so the map shows up without pressing F5
 - Marks maps you already have as **In library**
+- **Delete maps you have** with the bin button next to **In library**. It asks first and moves the whole set to the Recycle Bin; press F5 in osu! song select afterwards
 - Light on resources: idle at 0% CPU and below-normal process priority, so it won't steal frames from osu!
 
 ## Requirements

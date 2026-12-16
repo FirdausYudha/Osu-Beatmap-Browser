@@ -1,5 +1,5 @@
 # osu! beatmap browser: search the osu.direct mirror, filter by mode / status / stars, download into Songs.
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Net.Http
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Net.Http, Microsoft.VisualBasic
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $settingsFile = Join-Path $PSScriptRoot 'settings.txt'   # holds the chosen Songs folder
@@ -95,10 +95,12 @@ $mainXaml = @'
  <Grid Margin="16">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Grid>
-   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
    <TextBox x:Name="Search"/>
    <TextBlock x:Name="Hint" Text="Search title, artist, mapper or tags... (empty = newest)" Foreground="#6E6E85" FontSize="14" Margin="13,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
    <Button x:Name="Go" Grid.Column="1" Content="Search" Margin="8,0,0,0" Padding="24,8"/>
+   <Button x:Name="StudioBtn" Grid.Column="2" Content="Check out Skin Studio" Background="#2E2E3A" Margin="8,0,0,0"
+           ToolTip="Our other free app: build your own osu! skin from the skins you have (opens its GitHub page)"/>
   </Grid>
   <WrapPanel Grid.Row="1" Margin="0,14,0,6">
    <StackPanel Margin="0,0,28,8">
@@ -184,6 +186,8 @@ $rowXaml = @'
   </StackPanel>
   <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
    <Button x:Name="Play" Width="40" Padding="0,7" Background="#2E2E3A" Margin="0,0,8,0" ToolTip="Preview"/>
+   <Button x:Name="Del" Width="40" Padding="0,7" Background="#2E2E3A" Foreground="#FF8A9B" Margin="0,0,8,0" Content="&#xE74D;" Visibility="Collapsed"
+           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontWeight="Normal" ToolTip="Delete from osu! (moves it to the Recycle Bin)" AutomationProperties.Name="Delete from osu!"/>
    <Button x:Name="Dl" MinWidth="128" Content="Download"/>
   </StackPanel>
  </Grid>
@@ -233,6 +237,31 @@ function Set-Installed($btn) {
     $btn.Content = "$CHECK In library"
     $btn.Background = B '#2E5E3A'
     $btn.IsHitTestVisible = $false
+    $btn.FindName('Del').Visibility = 'Visible'
+}
+
+function Confirm-Delete($text) { [Windows.MessageBox]::Show($win, $text, 'Delete beatmap', 'YesNo', 'Warning', 'No') -eq 'Yes' }
+
+# everything osu! keeps for a set: the "<id> Artist - Title" folder, and an .osz that isn't imported yet
+function Remove-Beatmap($del) {
+    $dl = $del.FindName('Dl'); $id = "$($dl.Tag.id)"
+    $items = @(Get-ChildItem -LiteralPath $script:songs -Filter "$id*" | Where-Object { $_.Name -match "^$id(\D|$)" })
+    if ($items.Count) {
+        $names = ($items | ForEach-Object { $_.Name }) -join "`n"
+        if (-not (Confirm-Delete "Delete this beatmap with all its difficulties?`n`n$names`n`nIt moves to the Recycle Bin, so you can restore it from there.")) { return }
+    }
+    # AllDialogs: Windows itself warns when something is too big for the Recycle Bin and would be gone for good
+    $err = $null
+    foreach ($i in $items) {
+        try {
+            if ($i.PSIsContainer) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($i.FullName, 'AllDialogs', 'SendToRecycleBin') }
+            else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($i.FullName, 'AllDialogs', 'SendToRecycleBin') }
+        } catch { $err = $_.Exception.GetBaseException().Message }
+    }
+    if (@($items | Where-Object { Test-Path -LiteralPath $_.FullName }).Count) { $Status.Text = "Not deleted (is the map open in osu!?). $err"; return }
+    [void]$installed.Remove($id)
+    $dl.Content = 'Download'; $dl.Background = B '#FF66AA'; $dl.IsHitTestVisible = $true; $del.Visibility = 'Collapsed'
+    $Status.Text = if ($items.Count) { "Moved $($dl.Tag.title) to the Recycle Bin. Press F5 in osu! song select to update the list." } else { "$($dl.Tag.title) was already gone from your Songs folder." }
 }
 
 function New-Row($set) {
@@ -267,6 +296,7 @@ function New-Row($set) {
     $dl = $row.FindName('Dl'); $dl.Tag = $set
     if ($installed.Contains($id)) { Set-Installed $dl }
     $dl.Add_Click({ param($s) Start-Download $s })
+    $row.FindName('Del').Add_Click({ param($s) Remove-Beatmap $s })
     $row
 }
 
@@ -431,7 +461,7 @@ try {
     $win = [Windows.Markup.XamlReader]::Parse($mainXaml)
     $icon = Join-Path $PSScriptRoot 'assets\icon.ico'
     if (Test-Path -LiteralPath $icon) { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([uri]$icon) }
-    foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel', 'SortPanel', 'Featured') {
+    foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel', 'SortPanel', 'Featured', 'StudioBtn') {
         Set-Variable -Name $n -Value $win.FindName($n)
     }
 
@@ -471,6 +501,7 @@ try {
         })
     $OpenSongs.Add_Click({ if ($script:songs) { Start-Process explorer.exe -ArgumentList "`"$($script:songs)`"" } })
     $ChangeDest.Add_Click({ Select-SongsFolder })
+    $StudioBtn.Add_Click({ Start-Process 'https://github.com/FirdausYudha/Osu-Skin-Studio' })
     $found = Find-SongsFolder
     if ($found) { Use-SongsFolder $found }
     $win.Add_ContentRendered({ $Search.Focus(); if (-not $script:songs) { Select-SongsFolder } else { Start-Search } })
