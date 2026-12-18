@@ -17,6 +17,82 @@ function B($hex) { $brushConv.ConvertFromString($hex) }
 
 $installed = [Collections.Generic.HashSet[string]]::new()
 
+# ---------- updates from GitHub (logic) ----------
+# These run in a background runspace, so they only use each other and their parameters.
+$UPDATE_API = 'https://api.github.com/repos/FirdausYudha/Osu-Beatmap-Browser'
+$UPDATE_RAW = 'https://raw.githubusercontent.com/FirdausYudha/Osu-Beatmap-Browser'
+
+function Get-Web($url) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $c = [Net.WebClient]::new(); $c.Headers.Add('User-Agent', 'osu-beatmap-browser')
+    try { , $c.DownloadData($url) } finally { $c.Dispose() }
+}
+
+# git's own fingerprint of a file
+function Get-BlobSha([byte[]]$bytes) {
+    $sha = [Security.Cryptography.SHA1]::Create()
+    try { ([BitConverter]::ToString($sha.ComputeHash([byte[]]([Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)") + [byte]0 + $bytes))) -replace '-').ToLower() } finally { $sha.Dispose() }
+}
+
+# CRLF <-> LF without touching any other byte (GitHub stores LF, Windows scripts use CRLF)
+function Set-LineEnds([byte[]]$bytes, $eol) { $l1 = [Text.Encoding]::GetEncoding(28591); , $l1.GetBytes($l1.GetString($bytes).Replace("`r`n", "`n").Replace("`n", $eol)) }
+
+function Test-SameFile($path, $sha) {
+    if (-not [IO.File]::Exists($path)) { return $false }
+    $b = [IO.File]::ReadAllBytes($path)
+    (Get-BlobSha $b) -eq $sha -or (Get-BlobSha (Set-LineEnds $b "`n")) -eq $sha
+}
+
+# the newest commit on main and the app files that differ from it (tools/ and dotfiles aren't part of the app)
+function Find-Update($dir, $api) {
+    $c = [Text.Encoding]::UTF8.GetString((Get-Web "$api/commits/main")) | ConvertFrom-Json
+    $tree = [Text.Encoding]::UTF8.GetString((Get-Web "$api/git/trees/$($c.sha)?recursive=1")) | ConvertFrom-Json
+    $files = @(foreach ($f in $tree.tree) {
+            if ($f.type -ne 'blob' -or $f.path -match '^(tools/|\.)|\.\.|[:\\]') { continue }
+            if (-not (Test-SameFile (Join-Path $dir $f.path) $f.sha)) { @{ Path = $f.path; Sha = $f.sha } }
+        })
+    if (-not @($tree.tree | Where-Object { $_.path -eq 'osu-search.ps1' }).Count) { throw 'GitHub sent an unexpected file list.' }
+    @{ Commit = $c.sha; Date = ([datetime]$c.commit.committer.date).ToLocalTime().ToString('d MMM yyyy', [Globalization.CultureInfo]::InvariantCulture); What = ("$($c.commit.message)" -split "`n")[0].Trim(); Files = $files }
+}
+
+# downloads and checks everything first, keeps the old files in backups, then swaps; any failure puts the old files back
+function Install-Update($dir, $raw, $update, $sync) {
+    $new = [ordered]@{}
+    foreach ($f in @($update.Files | Sort-Object { $_.Path -eq 'osu-search.ps1' })) {   # the app itself last
+        $b = Get-Web "$raw/$($update.Commit)/$([uri]::EscapeUriString($f.Path))"
+        if ((Get-BlobSha $b) -ne $f.Sha) { throw "$($f.Path) arrived damaged. Nothing was changed." }
+        if ($f.Path -match '\.(ps1|bat)$') { $b = Set-LineEnds $b "`r`n" }
+        if ($f.Path -like '*.ps1') {
+            $err = $null; $tok = $null; [void][Management.Automation.Language.Parser]::ParseInput([Text.Encoding]::UTF8.GetString($b), [ref]$tok, [ref]$err)
+            if ($err) { throw "The new $($f.Path) has errors, so it was not installed." }
+        }
+        $new[$f.Path] = $b
+    }
+    $bk = Join-Path $dir "backups\before update $(Get-Date -Format 'yyyyMMdd-HHmmss')"; [void][IO.Directory]::CreateDirectory($bk)
+    $done = [Collections.Generic.List[string]]::new()
+    if ($sync) { $sync.Swapping = $true }
+    try {
+        foreach ($p in $new.Keys) {
+            $to = Join-Path $dir $p; $old = Join-Path $bk $p
+            if ([IO.File]::Exists($to)) { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($old)); [IO.File]::Copy($to, $old, $true) }
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to)); $done.Add($p); [IO.File]::WriteAllBytes($to, $new[$p])
+        }
+    } catch {
+        $why = $_.Exception.GetBaseException().Message
+        foreach ($p in $done) { $to = Join-Path $dir $p; $old = Join-Path $bk $p; try { if ([IO.File]::Exists($old)) { [IO.File]::Copy($old, $to, $true) } else { [IO.File]::Delete($to) } } catch {} }
+        throw "Could not replace the files, so the old version is back. $why"
+    } finally { if ($sync) { $sync.Swapping = $false } }
+}
+
+# settings.txt: line 1 = Songs folder (may be empty), then 'auto-update: off' if you turned it off
+function Test-AutoUpdate { -not ([IO.File]::Exists($settingsFile) -and @([IO.File]::ReadAllLines($settingsFile)) -contains 'auto-update: off') }
+function Save-Settings($folder, [bool]$auto) { [IO.File]::WriteAllLines($settingsFile, [string[]]@(@("$folder") + @(if (-not $auto) { 'auto-update: off' })), [Text.UTF8Encoding]::new($true)) }
+function Set-AutoUpdate([bool]$on) {
+    $folder = if ([IO.File]::Exists($settingsFile)) { @([IO.File]::ReadAllLines($settingsFile))[0] }
+    if ($folder -eq 'auto-update: off') { $folder = '' }
+    Save-Settings $folder $on
+}
+
 # saved choice first, then the usual places relative to this script, then the default osu! install
 function Find-SongsFolder {
     $saved = if (Test-Path -LiteralPath $settingsFile) { Get-Content -LiteralPath $settingsFile -TotalCount 1 }
@@ -29,9 +105,30 @@ function Use-SongsFolder($path) {
     $script:songs = $path
     $script:osuExe = @((Join-Path (Split-Path $path) 'osu!.exe'), (Join-Path $env:LOCALAPPDATA 'osu!\osu!.exe')) |
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    $installed.Clear()
-    Get-ChildItem -LiteralPath $path -Name | ForEach-Object { if ($_ -match '^(\d+)') { [void]$installed.Add($Matches[1]) } }
+    $installed.Clear(); Update-Library
     $DestLabel.Text = "Save to: $($path.Replace($env:USERPROFILE, '~'))"; $DestLabel.ToolTip = $path   # ~ keeps your username out of screenshots
+}
+
+# Windows stamps the folder whenever a beatmap is added or removed, so checking for news costs nothing
+function Test-SongsChanged { $script:songs -and [IO.Directory]::Exists($script:songs) -and [IO.Directory]::GetLastWriteTimeUtc($script:songs) -ne $script:songsSeen }
+
+# reads which beatmaps are in the Songs folder and corrects the "In library" marks of the maps on screen
+function Update-Library([switch]$Say) {
+    if (-not $script:songs -or -not [IO.Directory]::Exists($script:songs)) { if ($Say) { $Status.Text = "Can't find your Songs folder. Choose it with Change... at the bottom right." }; return }
+    $script:songsSeen = [IO.Directory]::GetLastWriteTimeUtc($script:songs)   # before reading: a map that arrives meanwhile is found next time
+    $before = @($installed); $installed.Clear()
+    foreach ($p in [IO.Directory]::EnumerateFileSystemEntries($script:songs)) {
+        if ([IO.Path]::GetFileName($p) -match '^(\d+)(?!.*\.part$)') { [void]$installed.Add($Matches[1]) }   # .part = still downloading
+    }
+    foreach ($id in @($script:rows.Keys)) {
+        $dl = $script:rows[$id].FindName('Dl'); $marked = $dl.FindName('Del').Visibility -eq 'Visible'
+        if (-not $dl.IsEnabled) { continue }   # downloading right now
+        if ($installed.Contains($id) -and -not $marked) { Set-Installed $dl } elseif ($marked -and -not $installed.Contains($id)) { Clear-Installed $dl }
+    }
+    $old = [Collections.Generic.HashSet[string]]::new([string[]]$before)
+    $new = @($installed | Where-Object { -not $old.Contains($_) }).Count; $gone = @($before | Where-Object { -not $installed.Contains($_) }).Count
+    if ($Say) { $Status.Text = "You have $($installed.Count) beatmaps: $new new, $gone removed since the last check." }
+    elseif ($before.Count -and ($new -or $gone)) { $Status.Text = "Your Songs folder changed: $new new, $gone removed." }
 }
 
 function Select-SongsFolder {
@@ -40,7 +137,7 @@ function Select-SongsFolder {
     $dlg.Description = 'Choose your osu! Songs folder (where beatmaps are saved)'
     if ($script:songs) { $dlg.SelectedPath = $script:songs }
     if ($dlg.ShowDialog() -ne 'OK') { return }
-    Set-Content -LiteralPath $settingsFile -Value $dlg.SelectedPath -Encoding UTF8
+    Save-Settings $dlg.SelectedPath (Test-AutoUpdate)
     Use-SongsFolder $dlg.SelectedPath
     Start-Search   # refresh the "In library" marks for the new folder
 }
@@ -95,12 +192,24 @@ $mainXaml = @'
  <Grid Margin="16">
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Grid>
-   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
    <TextBox x:Name="Search"/>
    <TextBlock x:Name="Hint" Text="Search title, artist, mapper or tags... (empty = newest)" Foreground="#6E6E85" FontSize="14" Margin="13,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
    <Button x:Name="Go" Grid.Column="1" Content="Search" Margin="8,0,0,0" Padding="24,8"/>
    <Button x:Name="StudioBtn" Grid.Column="2" Content="Check out Skin Studio" Background="#2E2E3A" Margin="8,0,0,0"
            ToolTip="Our other free app: build your own osu! skin from the skins you have (opens its GitHub page)"/>
+   <Button x:Name="UpdBtn" Grid.Column="3" Background="#2E2E3A" Margin="8,0,0,0" ToolTip="Check GitHub for a newer version, and choose if the app updates itself">
+    <TextBlock x:Name="UpdLabel" Text="Update"/>
+   </Button>
+   <Popup x:Name="UpdPopup" PlacementTarget="{Binding ElementName=UpdBtn}" Placement="Bottom" VerticalOffset="6" StaysOpen="False" AllowsTransparency="True">
+    <Border Background="#24242E" BorderBrush="#45455A" BorderThickness="1" CornerRadius="8" Padding="16" Width="350">
+     <StackPanel>
+      <TextBlock x:Name="UpdText" TextWrapping="Wrap" Foreground="#E8E8F0"/>
+      <Button x:Name="UpdGo" Margin="0,12,0,0" HorizontalAlignment="Left" Visibility="Collapsed"/>
+      <CheckBox x:Name="UpdAuto" Margin="0,14,0,0" Foreground="#C8C8D8" VerticalContentAlignment="Center" Content="Update automatically when the app starts" ToolTip="Downloads changed files from github.com/FirdausYudha/Osu-Beatmap-Browser. Your beatmaps and settings are not touched, and the old version is kept in the backups folder."/>
+     </StackPanel>
+    </Border>
+   </Popup>
   </Grid>
   <WrapPanel Grid.Row="1" Margin="0,14,0,6">
    <StackPanel Margin="0,0,28,8">
@@ -155,11 +264,12 @@ $mainXaml = @'
   </ScrollViewer>
   <Grid Grid.Row="3" Margin="0,12,0,0">
    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-   <TextBlock x:Name="Status" Foreground="#9A9AB0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+   <TextBlock x:Name="Status" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Foreground="#9A9AB0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
    <StackPanel Grid.Column="1" Orientation="Horizontal">
     <CheckBox x:Name="AutoImport" Content="Import into osu! right away" IsChecked="True" Foreground="#C8C8D8" VerticalAlignment="Center" Margin="0,0,14,0"
               ToolTip="Opens the .osz with osu!.exe after download (starts osu! if it is closed)"/>
-    <TextBlock x:Name="DestLabel" Text="Save to: (not set)" Foreground="#6E6E85" VerticalAlignment="Center" MaxWidth="280" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+    <TextBlock x:Name="DestLabel" Text="Save to: (not set)" Foreground="#6E6E85" VerticalAlignment="Center" MaxWidth="180" TextTrimming="CharacterEllipsis" Margin="0,0,8,0"/>
+    <Button x:Name="Refresh" Content="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontWeight="Normal" Padding="10,7" AutomationProperties.Name="Refresh beatmaps" Background="#2E2E3A" Margin="0,0,6,0" ToolTip="Look for new and removed beatmaps in your Songs folder (F5). This also happens by itself when you come back to this window."/>
     <Button x:Name="ChangeDest" Content="Change..." Background="#2E2E3A" Margin="0,0,6,0" ToolTip="Choose the osu! Songs folder"/>
     <Button x:Name="OpenSongs" Content="Open" Background="#2E2E3A" ToolTip="Open the Songs folder"/>
    </StackPanel>
@@ -240,6 +350,11 @@ function Set-Installed($btn) {
     $btn.FindName('Del').Visibility = 'Visible'
 }
 
+function Clear-Installed($btn) {
+    $btn.Content = 'Download'; $btn.Background = B '#FF66AA'; $btn.IsHitTestVisible = $true
+    $btn.FindName('Del').Visibility = 'Collapsed'
+}
+
 function Confirm-Delete($text) { [Windows.MessageBox]::Show($win, $text, 'Delete beatmap', 'YesNo', 'Warning', 'No') -eq 'Yes' }
 
 # everything osu! keeps for a set: the "<id> Artist - Title" folder, and an .osz that isn't imported yet
@@ -260,7 +375,7 @@ function Remove-Beatmap($del) {
     }
     if (@($items | Where-Object { Test-Path -LiteralPath $_.FullName }).Count) { $Status.Text = "Not deleted (is the map open in osu!?). $err"; return }
     [void]$installed.Remove($id)
-    $dl.Content = 'Download'; $dl.Background = B '#FF66AA'; $dl.IsHitTestVisible = $true; $del.Visibility = 'Collapsed'
+    Clear-Installed $dl
     $Status.Text = if ($items.Count) { "Moved $($dl.Tag.title) to the Recycle Bin. Press F5 in osu! song select to update the list." } else { "$($dl.Tag.title) was already gone from your Songs folder." }
 }
 
@@ -453,6 +568,55 @@ function Watch-Preview($j) {
     if ($ended -or $stuck) { Stop-Preview; $j.Finished = $true }
 }
 
+function Restart-App {
+    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$script:self`""
+    $win.Close()
+}
+
+# ---------- updates (UI) ----------
+
+# what the update box says, and its button: a label and what a click does
+function Show-Update($text, $button, $do) {
+    $UpdText.Text = $text; $script:updDo = $do
+    $UpdGo.Content = $button; $UpdGo.Visibility = if ($button) { 'Visible' } else { 'Collapsed' }
+}
+
+# looks for an update in the background; -Install also installs it
+function Start-Update([switch]$Install) {
+    if ($script:upd) { return }
+    Show-Update $(if ($Install) { 'Getting the newest version from GitHub...' } else { 'Checking GitHub...' })
+    $sync = [hashtable]::Synchronized(@{ Swapping = $false })
+    $code = ('Get-Web', 'Get-BlobSha', 'Set-LineEnds', 'Test-SameFile', 'Find-Update', 'Install-Update' | ForEach-Object { "function $_ {`n$((Get-Item "function:$_").Definition)`n}" }) -join "`n"
+    $code = "param(`$dir, `$api, `$raw, `$install, `$sync)`n`$ErrorActionPreference = 'Stop'`n$code`n`$u = Find-Update `$dir `$api; `$u.Installed = `$false; if (`$install -and `$u.Files.Count) { Install-Update `$dir `$raw `$u `$sync; `$u.Installed = `$true }; `$u"
+    $ps = [powershell]::Create(); [void]$ps.AddScript($code).AddArgument($PSScriptRoot).AddArgument($UPDATE_API).AddArgument($UPDATE_RAW).AddArgument([bool]$Install).AddArgument($sync)
+    $script:upd = @{ PS = $ps; H = $ps.BeginInvoke(); Sync = $sync }
+    $updTimer.Start()
+}
+
+function Watch-Update {
+    $p = $script:upd; if (-not $p.H.IsCompleted) { return }
+    $updTimer.Stop(); $script:upd = $null
+    try { $u = @($p.PS.EndInvoke($p.H))[0]; if ($p.PS.HadErrors -and -not $u) { throw $p.PS.Streams.Error[0].Exception } }
+    catch {
+        $e = $_.Exception.GetBaseException(); $msg = $e.Message
+        if ($e.Response -and [int]$e.Response.StatusCode -in 403, 429) { $msg = 'GitHub allows only so many checks an hour. Try again later.' } elseif ($e -is [Net.WebException]) { $msg = "Can't reach GitHub. $msg" }
+        Show-Update $msg 'Try again' { Start-Update }; return
+    } finally { $p.PS.Dispose() }
+    $what = "$($u.Date): $($u.What)"
+    if ($u.Installed) {
+        Show-Update "Updated to the version of $what`n`nRestart the app to use it. The old version is in the backups folder." 'Restart now' { Invoke-UpdateRestart }
+        $UpdLabel.Text = 'Restart to update'; $UpdBtn.Background = B '#FF66AA'; $Status.Text = 'The app was updated. Restart it when you are ready.'
+        $script:updReady = $true
+    } elseif (-not $u.Files.Count) { Show-Update "You have the newest version.`n$what" }
+    elseif ($script:isGit) { Show-Update "GitHub has a different version ($what).`n`nThis folder is a Git copy, so the app won't overwrite your code. Use git pull instead." }
+    else { Show-Update "A new version is available.`n$what" 'Install update' { Start-Update -Install } }
+}
+
+function Invoke-UpdateRestart {
+    if (@($script:jobs | Where-Object { $_.Name }).Count -and [Windows.MessageBox]::Show($win, 'Restarting now cancels the downloads that are still running. Continue?', 'Restart', 'OKCancel', 'Warning') -ne 'OK') { return }
+    Restart-App
+}
+
 try {
     (Get-Process -Id $PID).PriorityClass = 'BelowNormal'   # never compete with osu! for CPU
     # own taskbar group, so the taskbar shows this app's icon instead of PowerShell's
@@ -460,8 +624,8 @@ try {
     [void][Win.Shell]::SetCurrentProcessExplicitAppUserModelID('osu-beatmap-browser')
     $win = [Windows.Markup.XamlReader]::Parse($mainXaml)
     $icon = Join-Path $PSScriptRoot 'assets\icon.ico'
-    if (Test-Path -LiteralPath $icon) { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([uri]$icon) }
-    foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel', 'SortPanel', 'Featured', 'StudioBtn') {
+    if (Test-Path -LiteralPath $icon) { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([IO.MemoryStream]::new([IO.File]::ReadAllBytes($icon)), 'None', 'OnLoad') }   # from memory, so an update can replace the file
+    foreach ($n in 'Search', 'Hint', 'Go', 'ModePanel', 'RankPanel', 'StarLabel', 'MinStar', 'MaxStar', 'Scroll', 'List', 'More', 'Status', 'AutoImport', 'OpenSongs', 'ChangeDest', 'DestLabel', 'SortPanel', 'Featured', 'StudioBtn', 'Refresh', 'UpdBtn', 'UpdLabel', 'UpdPopup', 'UpdText', 'UpdGo', 'UpdAuto') {
         Set-Variable -Name $n -Value $win.FindName($n)
     }
 
@@ -502,10 +666,20 @@ try {
     $OpenSongs.Add_Click({ if ($script:songs) { Start-Process explorer.exe -ArgumentList "`"$($script:songs)`"" } })
     $ChangeDest.Add_Click({ Select-SongsFolder })
     $StudioBtn.Add_Click({ Start-Process 'https://github.com/FirdausYudha/Osu-Skin-Studio' })
+    $script:self = $PSCommandPath
+    $script:upd = $null; $script:updDo = $null; $script:updReady = $false; $script:isGit = Test-Path -LiteralPath (Join-Path $PSScriptRoot '.git')
+    $updTimer = [Windows.Threading.DispatcherTimer]::new(); $updTimer.Interval = [TimeSpan]::FromMilliseconds(200); $updTimer.Add_Tick({ Watch-Update })
+    $UpdAuto.IsChecked = (Test-AutoUpdate) -and -not $script:isGit; $UpdAuto.IsEnabled = -not $script:isGit
+    $UpdAuto.Add_Click({ try { Set-AutoUpdate ([bool]$UpdAuto.IsChecked) } catch { $Status.Text = "Couldn't save that: $($_.Exception.Message)" } })
+    $UpdGo.Add_Click({ & $script:updDo })
+    $UpdBtn.Add_Click({ $UpdPopup.IsOpen = $true; if (-not $script:updReady) { Start-Update } })
+    $Refresh.Add_Click({ Update-Library -Say })
+    $win.Add_KeyDown({ param($s, $e) if ($e.Key -eq 'F5') { $e.Handled = $true; Update-Library -Say } })
+    $win.Add_Activated({ if (Test-SongsChanged) { Update-Library } })   # back from osu! or Explorer: pick up new beatmaps
     $found = Find-SongsFolder
     if ($found) { Use-SongsFolder $found }
-    $win.Add_ContentRendered({ $Search.Focus(); if (-not $script:songs) { Select-SongsFolder } else { Start-Search } })
-    $win.Add_Closed({ $timer.Stop(); $player.Dispose(); $http.Dispose() })
+    $win.Add_ContentRendered({ $Search.Focus(); if (-not $script:songs) { Select-SongsFolder } else { Start-Search }; if ($UpdAuto.IsChecked) { Start-Update -Install } })
+    $win.Add_Closed({ if ($script:upd) { $n = 0; while ($script:upd.Sync.Swapping -and $n++ -lt 100) { Start-Sleep -Milliseconds 50 } }; $timer.Stop(); $player.Dispose(); $http.Dispose() })
 
     [void]$win.ShowDialog()
 } catch {

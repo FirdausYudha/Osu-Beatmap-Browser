@@ -20,7 +20,7 @@ Also check out [osu! skin studio](https://github.com/FirdausYudha/Osu-Skin-Studi
 - Song preview, cover art, BPM and length
 - One-click download with progress, straight into your Songs folder
 - Optional instant import: hands the `.osz` to osu! so the map shows up without pressing F5
-- Marks maps you already have as **In library**
+- Marks maps you already have as **In library**. Maps you add or remove elsewhere are picked up when you come back to the window, or with the refresh button next to **Change...** (F5)
 - **Delete maps you have** with the bin button next to **In library**. It asks first and moves the whole set to the Recycle Bin; press F5 in osu! song select afterwards
 - Light on resources: idle at 0% CPU and below-normal process priority, so it won't steal frames from osu!
 
@@ -38,6 +38,12 @@ Windows 10 or 11. Nothing to install: it uses the PowerShell 5.1 and WPF that sh
 
 If Windows blocks the script after downloading, right-click `osu-search.ps1` > Properties > tick **Unblock**.
 The exe isn't code-signed, so SmartScreen may warn the first time: click **More info > Run anyway**, or use `osu-search.bat`.
+
+## Updates
+
+The app updates itself from this repository when it starts: it compares its files with the newest version on GitHub and downloads only what changed, in the background. **Update** at the top right then says **Restart to update**. That button also checks right away, and has the switch to turn automatic updates off.
+
+Every file is checked before anything is replaced, and the old version is kept in `backups`. If something fails, the old version stays. Your beatmaps and settings are never touched. Changes you made to the program's own files are replaced (find them in `backups`). In a Git clone it never overwrites files: use `git pull`. The exe only starts the script, so it isn't updated.
 
 ## How it works
 
